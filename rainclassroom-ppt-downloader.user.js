@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         长江雨课堂PPT下载器
 // @namespace    https://github.com/DDDDDK1/rainclassroom-ppt-downloader
-// @version      1.7.0
+// @version      1.8.0
 // @description  便捷下载长江雨课堂中的PPT课件（增量检测）
 // @author       DDDDDK1
 // @homepageURL  https://github.com/DDDDDK1/rainclassroom-ppt-downloader
@@ -115,19 +115,20 @@ const RCLogic = (function () {
         resource
       });
     };
+    // 跨类型比较：行内展开的文件行引用取自 dataset（恒为字符串），缓存里的 id 可能是数字（真实 API 以数字返回）
+    const sameId = (a, b) => a != null && b != null && String(a) === String(b);
+    const findCourse = (ref) => cache.courses.find(
+      (c) => sameId(c.courseId, ref.courseId) && sameId(c.classroomId, ref.classroomId)
+    );
     (courseRefs || []).forEach((ref) => {
-      const course = cache.courses.find(
-        (c) => c.courseId === ref.courseId && c.classroomId === ref.classroomId
-      );
+      const course = findCourse(ref);
       if (!course) return;
       (course.resources || []).forEach((r) => push(course, r));
     });
     (resourceRefs || []).forEach((ref) => {
-      const course = cache.courses.find(
-        (c) => c.courseId === ref.courseId && c.classroomId === ref.classroomId
-      );
+      const course = findCourse(ref);
       if (!course) return;
-      const resource = (course.resources || []).find((r) => r.resourceId === ref.resourceId);
+      const resource = (course.resources || []).find((r) => sameId(r.resourceId, ref.resourceId));
       if (resource) push(course, resource);
     });
     return result;
@@ -221,6 +222,37 @@ const RCLogic = (function () {
       fileCount: files.length,
       courseCount: historyCourseCount(files)
     };
+  }
+
+  // ===== 新版完整课件接口（lesson-summary）解析与回退判定 =====
+  // 概览 data → 有效 presentations（id 必需，归一化为字符串；title 可空）
+  function extractPresentations(data) {
+    const list = data && Array.isArray(data.presentations) ? data.presentations : [];
+    const out = [];
+    for (const p of list) {
+      if (!p || p.id == null || p.id === '') continue;
+      out.push({ id: String(p.id), title: p.title == null ? '' : String(p.title) });
+    }
+    return out;
+  }
+
+  // 单个 PPT 的 data → 按序取非空封面 URL（slides[].cover）
+  function extractSlideCovers(data) {
+    const slides = data && Array.isArray(data.slides) ? data.slides : [];
+    const out = [];
+    for (const s of slides) {
+      if (s && typeof s.cover === 'string' && s.cover) out.push(s.cover);
+    }
+    return out;
+  }
+
+  // 新版接口不适用 → 回退旧链路；401（登录失效）与其他错误不回退
+  function shouldFallbackLessonSummary(err) {
+    if (!err) return false;
+    if (err.code === 401) return false;
+    if (err.status === 404 || err.bizCode === 404) return true;
+    const msg = String(err.message || '');
+    return /\b404\b/.test(msg) || /未找到.*PPT|not found/i.test(msg);
   }
 
   // 文件名净化：过滤 Windows/跨平台非法字符（Task：前端合成 PDF）
@@ -345,6 +377,9 @@ const RCLogic = (function () {
     serializeHistory,
     appendHistory,
     snapshotHistoryRecord,
+    extractPresentations,
+    extractSlideCovers,
+    shouldFallbackLessonSummary,
     sanitizeFilename,
     jpegDimensions,
     buildSlidesPdf,
@@ -371,7 +406,9 @@ if (typeof window !== 'undefined') window.RCLogic = RCLogic;
     chapter: '/mooc-api/v1/lms/learn/course/chapter',
     leafInfo: '/edu_admin/leaf_level_info/',
     review: '/api/v3/classroom-report/student/review',
-    ppt: '/api/v3/classroom-report/student/ppt'
+    ppt: '/api/v3/classroom-report/student/ppt',
+    lessonSummary: '/api/v3/lesson-summary/student',
+    lessonPresentation: '/api/v3/lesson-summary/student/presentation'
   };
 
   function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
@@ -396,14 +433,20 @@ if (typeof window !== 'undefined') window.RCLogic = RCLogic;
         signal: controller.signal
       });
       if (res.status === 401) throw Object.assign(new Error('AUTH_EXPIRED'), { code: 401 });
-      if (!res.ok) throw new Error('HTTP ' + res.status);
+      if (!res.ok) {
+        const httpErr = new Error('HTTP ' + res.status);
+        httpErr.status = res.status;
+        throw httpErr;
+      }
       const data = await res.json();
       // 业务错误码检查（Task 5 Minor）：HTTP ok 但业务码非成功 → 抛明确信息
       if (data && typeof data.errcode === 'number' && data.errcode !== 0) {
         throw new Error('业务错误 errcode=' + data.errcode + (data.msg ? '：' + data.msg : ''));
       }
       if (data && typeof data.code === 'number' && data.code !== 0) {
-        throw new Error('业务错误 code=' + data.code + (data.msg ? '：' + data.msg : ''));
+        const bizErr = new Error('业务错误 code=' + data.code + (data.msg ? '：' + data.msg : ''));
+        bizErr.bizCode = data.code;
+        throw bizErr;
       }
       return data;
     } catch (err) {
@@ -423,11 +466,22 @@ if (typeof window !== 'undefined') window.RCLogic = RCLogic;
         return await fetchJson(url, payload);
       } catch (err) {
         if (err.code === 401) throw err; // 登录失效不重试
+        if (err.status === 404 || err.bizCode === 404) throw err; // 接口不存在不重试（新版接口回退判定）
         lastErr = err;
         if (i < retries - 1) await sleep(2000); // 延时2s重试
       }
     }
     throw lastErr;
+  }
+
+  // 新版课件接口请求头：网页端同源请求约定（csrftoken/xtbz 由 fetchJson 统一附带）
+  function lessonHeaders(classroomId, uvId) {
+    return {
+      'x-client': 'web',
+      'xt-agent': 'web',
+      ...(classroomId ? { 'classroom-id': String(classroomId) } : {}),
+      ...(uvId ? { 'uv-id': String(uvId), 'university-id': String(uvId) } : {})
+    };
   }
 
   const Api = {
@@ -482,6 +536,20 @@ if (typeof window !== 'undefined') window.RCLogic = RCLogic;
       const url = `${API.ppt}?lesson_id=${coursewareId}&presentationId=${presentationId}&front_time=${Date.now()}`;
       const data = await fetchWithRetry(url);
       return data.data.slideList || [];
+    },
+
+    // 7. 新版课件概览 → presentations[]（完整课件，含课堂未展示页）
+    async fetchLessonSummary(lessonId, classroomId, uvId) {
+      const url = `${API.lessonSummary}?lesson_id=${encodeURIComponent(lessonId)}`;
+      const data = await fetchWithRetry(url, { headers: lessonHeaders(classroomId, uvId) });
+      return data.data;
+    },
+
+    // 8. 单个 PPT → slides[]（slides[].cover 为该页图片 URL）
+    async fetchPresentation(lessonId, presentationId, classroomId, uvId) {
+      const url = `${API.lessonPresentation}?presentation_id=${encodeURIComponent(presentationId)}&lesson_id=${encodeURIComponent(lessonId)}`;
+      const data = await fetchWithRetry(url, { headers: lessonHeaders(classroomId, uvId) });
+      return data.data;
     }
   };
 
@@ -1446,15 +1514,59 @@ if (typeof window !== 'undefined') window.RCLogic = RCLogic;
     return { pages, failed };
   }
 
+  // ===== 幻灯片来源：新版 lesson-summary（完整课件）优先，旧课堂回顾链路回退 =====
+
+  // 旧链路（回退）：课堂回顾 review → ppt，仅含课堂实际放映过的幻灯片
+  async function fetchLegacySlideCovers(coursewareId) {
+    const review = await Api.fetchReview(coursewareId);
+    if (!review || !review.timelineList || !review.timelineList.length) return [];
+    const presentationId = review.timelineList[0].presentationId;
+    if (!presentationId) return [];
+    const slideList = await Api.fetchPpt(coursewareId, presentationId);
+    return (slideList || []).map((s) => s && s.cover).filter(Boolean);
+  }
+
+  // 新版链路：summary → 逐个 presentation → 完整 slides（一课时多 PPT 按序合并）；
+  // 返回 null 表示「新版不适用 / 无结果」，由上层回退旧链路
+  async function fetchFullSlideCovers(coursewareId, classroomId) {
+    const uvId = uvIdFromCookie();
+    const summary = await Api.fetchLessonSummary(coursewareId, classroomId, uvId);
+    const presentations = Logic.extractPresentations(summary);
+    if (!presentations.length) return null;
+    const covers = [];
+    for (const p of presentations) {
+      try {
+        const pres = await Api.fetchPresentation(coursewareId, p.id, classroomId, uvId);
+        covers.push(...Logic.extractSlideCovers(pres));
+      } catch (err) {
+        if (err && err.code === 401) throw err;
+        console.warn('[雨课堂PPT下载器] 新版接口 PPT 拉取失败，已跳过：' + p.id + ' — ' + (err && err.message || err));
+      }
+    }
+    return covers.length ? covers : null;
+  }
+
+  // 解析某课件的全部幻灯片封面 URL：新版优先；不可用 / 无结果 → 回退旧课堂回顾链路
+  async function resolveSlideCovers(coursewareId, classroomId) {
+    try {
+      const covers = await fetchFullSlideCovers(coursewareId, classroomId);
+      if (covers) return covers;
+      console.warn('[雨课堂PPT下载器] 新版课件接口无幻灯片，回退课堂回顾接口（可能缺少未展示页）');
+    } catch (err) {
+      if (err && err.code === 401) throw err;
+      if (!Logic.shouldFallbackLessonSummary(err)) throw err;
+      console.warn('[雨课堂PPT下载器] 新版课件接口不可用，回退课堂回顾接口（可能缺少未展示页）：' + (err && err.message || err));
+    }
+    return fetchLegacySlideCovers(coursewareId);
+  }
+
   // 编排：API 懒加载链 → 拉取页面 → 合成 PDF；返回 { blob, failed }
   async function buildSlidesPdfBlob({ classroomId, leafId }, onProgress) {
     const leafInfo = await Api.fetchLeafInfo(classroomId, leafId, uvIdFromCookie());
     if (!leafInfo.courseware_id) throw Logic.coursewareNoFileError();
-    const review = await Api.fetchReview(leafInfo.courseware_id);
-    if (!review || !review.timelineList || !review.timelineList.length) throw Logic.coursewareNoFileError();
-    const presentationId = review.timelineList[0].presentationId;
-    const slideList = await Api.fetchPpt(leafInfo.courseware_id, presentationId);
-    if (!slideList || !slideList.length) throw Logic.coursewareNoFileError();
+    const covers = await resolveSlideCovers(leafInfo.courseware_id, classroomId);
+    if (!covers.length) throw Logic.coursewareNoFileError();
+    const slideList = covers.map((cover) => ({ cover }));
     const { pages, failed } = await fetchSlidePages(slideList, onProgress);
     const pdf = Logic.buildSlidesPdf(pages);
     return { blob: new Blob([pdf], { type: 'application/pdf' }), failed };

@@ -75,6 +75,8 @@
 
 图片型课件（`type:'img'`）无原始 PPT/PDF 文件，只有分片图片（见 §6）。脚本在前端逐页拉取完整封面字节，合成为单个 PDF 后自动下载（无弹窗、无外部 Chrome）：
 
+> 默认优先走 §8 新版完整课件接口；仅当新版不可用时回退以下 §5-§6 旧链路。
+
 - **API 链**（懒加载，随下载按需请求）：
   - `fetchLeafInfo(classroomId, leafId, uv_id)`（§4）→ 取 `courseware_id`
   - `fetchReview(courseware_id)`（§5）→ 取 `timelineList[0].presentationId`
@@ -83,9 +85,37 @@
 - **合成**：`Logic.buildSlidesPdf(pages)`——JPEG 字节直嵌（`/Filter /DCTDecode`，免解码），页尺寸统一为第一个成功页，其余页等比缩放居中（铺白底，不拉伸变形）。
 - **下载**：合成 PDF → Blob → 浏览器原生下载 `sanitizeFilename(name) + '.pdf'`（文件名过滤 `\ / : * ? " < > |` 非法字符）。
 
+## 8. 新版完整课件接口（2026-12-20 接入，优先）
+
+> 接口来源：开源项目 rain-class-reviewer 的接口文档与实现（`references/yuketang-api.md`、`src/extract.js`）。旧 `classroom-report/student/review`（§5）仅作为新版不可用时的回退数据源。
+
+### 8.1 课件概览（一次课时的全部 PPT）
+
+- **URL**: `GET /api/v3/lesson-summary/student?lesson_id={courseware_id}`
+- **响应**: `{code:0, data:{presentations:[{id, title}]}}`
+- `presentations[]` → 该课时的全部 PPT（可能多个；按返回顺序）
+
+### 8.2 单个 PPT 的全部幻灯片
+
+- **URL**: `GET /api/v3/lesson-summary/student/presentation?presentation_id={id}&lesson_id={courseware_id}`
+- **响应**: `{code:0, data:{slides:[{cover, ...}]}}`
+- `slides[].cover` → 每页 PPT 图片 URL（**含未在课堂展示过的页面**）
+
+### 8.3 请求头（新版接口）
+
+`x-csrftoken`（Cookie `csrftoken`）、`xtbz: ykt`、`x-client: web`、`xt-agent: web`、`classroom-id: {classroom_id}`、`uv-id` / `university-id`（Cookie `uv_id`）。
+
+### 8.4 取图策略（新版优先 → 旧链路回退）
+
+- 新版：`lesson-summary/student` → 逐个 `lesson-summary/student/presentation` → 合并 `slides[].cover`（多 PPT 顺序合并为一个 PDF）
+- 回退：新版 404 / 业务 code=404 / 无 `presentations` / 空 / 全部无 slides → 走 §5-§6 `review → ppt` 旧链路（仅课堂展示过的幻灯片，console.warn 提示）
+- 401 不回退（登录失效直接抛）
+
 ## 请求时序（脚本模拟）
 
 ```
-课程列表 → 对每课: 课程详情(拿 course_sign) → chapter(拿 leaf) → 每 leaf: leaf_level_info(拿 courseware_id)
-       → review(拿 presentationId) → ppt(拿 slideList) → fetch 封面字节 → buildSlidesPdf 合成 → Blob 下载
+【新版优先】课程列表 → 课程详情(拿 course_sign) → chapter(拿 leaf) → leaf_level_info(拿 courseware_id)
+       → lesson-summary/student(拿 presentations[]) → 每个 PPT: lesson-summary/student/presentation(拿 slides[].cover)
+       → fetch 封面字节 → buildSlidesPdf 合成 → Blob 下载
+【回退】review(拿 presentationId) → ppt(拿 slideList) → fetch 封面字节 → buildSlidesPdf 合成 → Blob 下载
 ```
