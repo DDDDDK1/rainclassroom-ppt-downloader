@@ -100,19 +100,20 @@ const RCLogic = (function () {
         resource
       });
     };
+    // 跨类型比较：行内展开的文件行引用取自 dataset（恒为字符串），缓存里的 id 可能是数字（真实 API 以数字返回）
+    const sameId = (a, b) => a != null && b != null && String(a) === String(b);
+    const findCourse = (ref) => cache.courses.find(
+      (c) => sameId(c.courseId, ref.courseId) && sameId(c.classroomId, ref.classroomId)
+    );
     (courseRefs || []).forEach((ref) => {
-      const course = cache.courses.find(
-        (c) => c.courseId === ref.courseId && c.classroomId === ref.classroomId
-      );
+      const course = findCourse(ref);
       if (!course) return;
       (course.resources || []).forEach((r) => push(course, r));
     });
     (resourceRefs || []).forEach((ref) => {
-      const course = cache.courses.find(
-        (c) => c.courseId === ref.courseId && c.classroomId === ref.classroomId
-      );
+      const course = findCourse(ref);
       if (!course) return;
-      const resource = (course.resources || []).find((r) => r.resourceId === ref.resourceId);
+      const resource = (course.resources || []).find((r) => sameId(r.resourceId, ref.resourceId));
       if (resource) push(course, resource);
     });
     return result;

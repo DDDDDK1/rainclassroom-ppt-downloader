@@ -60,3 +60,52 @@ test('collectSelection 空输入 → 空数组', () => {
   assert.deepEqual(L.collectSelection(makeCache(), null, null), []);
   assert.deepEqual(L.collectSelection(makeCache(), [], []), []);
 });
+
+// 回归（v1.7.0 行内展开单文件下载）：真实 API 的 course.id / classroom_id 为数字，
+// 缓存里也是数字；而文件行引用取自 DOM dataset（恒为字符串）。strict === 会导致匹配不到。
+function makeNumericCache() {
+  return {
+    version: 1,
+    courses: [
+      {
+        courseId: 90001, classroomId: 23516328, className: '临床1班', courseName: '内科学',
+        resources: [
+          { resourceId: '700001', name: '第一章', type: 'img', url: null },
+          { resourceId: '700002', name: '第二章', type: 'img', url: null }
+        ],
+        scanTime: 1
+      },
+      {
+        courseId: 90002, classroomId: 23516329, className: '临床2班', courseName: '外科学',
+        resources: [{ resourceId: '700003', name: '第一章', type: 'img', url: null }],
+        scanTime: 1
+      }
+    ]
+  };
+}
+
+test('collectSelection 数字 ID 缓存 + dataset 字符串引用 → 命中具体文件', () => {
+  const files = L.collectSelection(makeNumericCache(), null, [
+    { courseId: '90001', classroomId: '23516328', resourceId: '700001' }
+  ]);
+  assert.equal(files.length, 1);
+  assert.equal(files[0].resource.resourceId, '700001');
+  assert.equal(files[0].courseName, '内科学');
+  assert.equal(files[0].classroomId, 23516328); // 输出仍是缓存原值
+});
+
+test('collectSelection 数字 ID 缓存 + 数字引用（整门）→ 展开全部资源', () => {
+  const files = L.collectSelection(makeNumericCache(), [{ courseId: 90002, classroomId: 23516329 }], null);
+  assert.equal(files.length, 1);
+  assert.equal(files[0].resource.resourceId, '700003');
+});
+
+test('collectSelection 数字 ID 缓存 + 整门与单文件混合 → 去重合并', () => {
+  const files = L.collectSelection(
+    makeNumericCache(),
+    [{ courseId: 90001, classroomId: 23516328 }],
+    [{ courseId: '90001', classroomId: '23516328', resourceId: '700001' }]
+  );
+  assert.equal(files.length, 2); // 700001 只出现一次
+  assert.deepEqual(files.map((f) => f.resource.resourceId).sort(), ['700001', '700002']);
+});
