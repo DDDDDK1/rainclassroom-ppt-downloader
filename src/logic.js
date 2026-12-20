@@ -209,6 +209,37 @@ const RCLogic = (function () {
     };
   }
 
+  // ===== 新版完整课件接口（lesson-summary）解析与回退判定 =====
+  // 概览 data → 有效 presentations（id 必需，归一化为字符串；title 可空）
+  function extractPresentations(data) {
+    const list = data && Array.isArray(data.presentations) ? data.presentations : [];
+    const out = [];
+    for (const p of list) {
+      if (!p || p.id == null || p.id === '') continue;
+      out.push({ id: String(p.id), title: p.title == null ? '' : String(p.title) });
+    }
+    return out;
+  }
+
+  // 单个 PPT 的 data → 按序取非空封面 URL（slides[].cover）
+  function extractSlideCovers(data) {
+    const slides = data && Array.isArray(data.slides) ? data.slides : [];
+    const out = [];
+    for (const s of slides) {
+      if (s && typeof s.cover === 'string' && s.cover) out.push(s.cover);
+    }
+    return out;
+  }
+
+  // 新版接口不适用 → 回退旧链路；401（登录失效）与其他错误不回退
+  function shouldFallbackLessonSummary(err) {
+    if (!err) return false;
+    if (err.code === 401) return false;
+    if (err.status === 404 || err.bizCode === 404) return true;
+    const msg = String(err.message || '');
+    return /\b404\b/.test(msg) || /未找到.*PPT|not found/i.test(msg);
+  }
+
   // 文件名净化：过滤 Windows/跨平台非法字符（Task：前端合成 PDF）
   function sanitizeFilename(name) {
     const s = String(name || '').replace(/[\/\\:*?"<>|]/g, '_').trim();
@@ -331,6 +362,9 @@ const RCLogic = (function () {
     serializeHistory,
     appendHistory,
     snapshotHistoryRecord,
+    extractPresentations,
+    extractSlideCovers,
+    shouldFallbackLessonSummary,
     sanitizeFilename,
     jpegDimensions,
     buildSlidesPdf,
